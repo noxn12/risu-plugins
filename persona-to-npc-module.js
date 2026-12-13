@@ -1,7 +1,7 @@
 //@name persona_to_npc_module
 //@display-name 페르소나 → NPC 모듈 변환기
 //@api 3.0
-//@version 1.2.0
+//@version 1.2.1
 //@update-url https://raw.githubusercontent.com/noxn12/risu-plugins/main/persona-to-npc-module.js
 //@description 유저 페르소나와 페르소나 에셋 모듈을 연동해 NPC 모듈로 자동 변환하고, 원하는 채팅방에 즉시 적용합니다.
 
@@ -258,6 +258,50 @@
 
   const EXT_OPT_RE_STR = '(?:\\.(?:png|jpe?g|webp|gif|avif))?';
   const WILDCARD_GROUP_RE = /\((?:\.\*\??|\.\+\??|\[\^[^\]]+\][+*]\??)\)/;
+  const NSFW_ASSET_NAME_RE =
+    /\b(sex|cum|cumshot|bondage|choking|blowjob|fellatio|oral|paizuri|titjob|boobjob|handjob|footjob|anal|vaginal|masturbat\w*|orgasm|climax|ahegao|creampie|bukkake|nude|naked|nsfw|hentai|bdsm|spank\w*|grop\w*|nipple\w*|pussy|cock|dick|penis|cunnilingus|fingering|penetration|cowgirl|doggy|missionary|mating|rape|molest\w*|tentacle\w*|undress\w*|strip\w*|intercrural|thighjob|deepthroat|gagging|lewd|erotic|explicit|fuck\w*|suck\w*|lick\w*)\b|(야스|섹스|정액|질내|사정|자위|절정|아헤가오|펠라|파이즈리|애널|알몸|나체|노출|결박|본디지|수치|애무|삽입)/i;
+  const VARIETY_PUSH_CLAUSE_RE =
+    /(?:,?\s*and\s+)?it'?s\s+better\s+to\s+have\s+variety\s+than\s+to\s+repeat\s+images[^.\r\n]*\.?/gi;
+
+  function classifyAssetNames(names) {
+    const sfw = [];
+    const nsfw = [];
+    for (const name of names || []) {
+      const s = String(name || '').trim();
+      if (!s) continue;
+      if (NSFW_ASSET_NAME_RE.test(s)) nsfw.push(s);
+      else sfw.push(s);
+    }
+    return { sfw, nsfw };
+  }
+
+  function buildStrictSceneMatchRule(npcName) {
+    return [
+      `[Strict Scene-Matching Rules for ${npcName}'s Images]`,
+      `- Scene accuracy STRICTLY overrides variety. Repeating the best-fitting image is MUCH better than picking a mismatched one.`,
+      `- During NSFW / explicit sexual scenes: ONLY select NSFW/explicit action, pose, or climax images that match the exact ongoing physical act. Do NOT mix in casual SFW emotion/daily images while an explicit act is happening.`,
+      `- During SFW / casual / non-sexual scenes: ONLY select SFW emotion/daily images. NEVER output NSFW images during normal conversation.`,
+    ].join('\n');
+  }
+
+  function applyStrictSceneRuleToLore(content, npcName) {
+    const src = String(content || '');
+    if (!src) return src;
+    // 억지 다양성("better to have variety than to repeat images") 문구 완화 (줄바꿈 보존)
+    let cleaned = src.replace(VARIETY_PUSH_CLAUSE_RE, '').replace(/[ \t]{2,}/g, ' ');
+    // 이미 규칙이 붙어있지 않은 경우에만 추가
+    if (!cleaned.includes('[Strict Scene-Matching Rules')) {
+      cleaned = cleaned.trimEnd() + '\n\n' + buildStrictSceneMatchRule(npcName);
+    }
+    return cleaned.trim();
+  }
+
+  function isLikelyAssetGuideLore(entry) {
+    if (!entry || typeof entry.content !== 'string') return false;
+    return /\b(image|img|asset|command|keyword|sprite|portrait|emotion)\b|(에셋|이미지|출력|명령어|키워드)/i.test(
+      entry.content
+    );
+  }
 
   /**
    * 실제 등록된 에셋 이름 목록으로 정규식 화이트리스트 패턴 생성 (긴 이름 우선 매칭)
@@ -612,9 +656,10 @@
       }
 
       if (Array.isArray(assetModule.lorebook)) {
+        let appliedStrictScene = false;
         for (const entry of safeClone(assetModule.lorebook)) {
           if (!entry || typeof entry !== 'object') continue;
-          // 1) 반드시 {{user}} 치환 전에 유저 출력 금지 문구를 먼저 제거
+          // 1) 반드시 {{user}} 치환 전에 유저 출력 금지 및 타 캐릭터 차단 문구를 먼저 제거
           if (options.stripUserBlockers !== false && typeof entry.content === 'string') {
             const stripped = stripUserAssetBlockers(entry.content);
             entry.content = stripped.text;
@@ -632,7 +677,24 @@
               entry.secondkey = replaceUserPlaceholders(entry.secondkey, npcName);
             }
           }
+          // 3) 상황 일치 강화 (SFW/NSFW 분리 + 억지 다양성 제거)
+          if (options.strictSceneMatch !== false && isLikelyAssetGuideLore(entry)) {
+            entry.content = applyStrictSceneRuleToLore(entry.content, npcName);
+            appliedStrictScene = true;
+          }
           lorebook.push(entry);
+        }
+        // 에셋 출력 로어북을 못 찾았더라도 에셋이 있으면 규칙 로어북 1개 보강
+        if (options.strictSceneMatch !== false && !appliedStrictScene && assets.length > 0) {
+          lorebook.push(
+            createLoreEntry({
+              comment: `[NPC 에셋 상황 일치 규칙] ${npcName}`,
+              content: buildStrictSceneMatchRule(npcName),
+              key: '',
+              insertorder: (Number(options.insertOrder) || 100) - 2,
+              alwaysActive: options.alwaysActive !== false,
+            })
+          );
         }
       }
 
@@ -699,23 +761,48 @@
 
       if (exposedAssetNames.length > 0) {
         const maxHeight = Math.max(120, Math.min(900, Number(options.imageMaxHeight) || 420));
-        const assetListText = exposedAssetNames.join(', ');
+        const classified = classifyAssetNames(exposedAssetNames);
+        const hasSplitGroups =
+          options.strictSceneMatch !== false &&
+          classified.sfw.length > 0 &&
+          classified.nsfw.length > 0;
 
-        // AI 출력 지시문 로어북 자동 생성
+        // AI 출력 지시문 로어북 자동 생성 (SFW/NSFW 자동 분류 포함)
         const guideLines = [
           `[NPC Asset Display Rules for ${npcName}]`,
           `Whenever ${npcName} appears, speaks, or changes emotion/pose in the scene, output ONE matching image tag on its own line using the exact format:`,
           `[IMG:${tagName}:ASSET_NAME]`,
           '',
-          `Available ASSET_NAME values for ${npcName} (use ONLY names from this list):`,
-          assetListText,
-          '',
+        ];
+
+        if (hasSplitGroups) {
+          guideLines.push(
+            `Available SFW / Emotion & Daily ASSET_NAME values (use ONLY in normal / non-sexual scenes):`,
+            classified.sfw.join(', '),
+            '',
+            `Available NSFW / Explicit Scene ASSET_NAME values (use ONLY during explicit sexual scenes; do NOT mix SFW emotion images during ongoing sexual acts):`,
+            classified.nsfw.join(', '),
+            ''
+          );
+        } else {
+          guideLines.push(
+            `Available ASSET_NAME values for ${npcName} (use ONLY names from this list):`,
+            exposedAssetNames.join(', '),
+            ''
+          );
+        }
+
+        guideLines.push(
           `Rules:`,
           `- Replace ASSET_NAME with an exact entry from the list above.`,
           `- Example: [IMG:${tagName}:${exposedAssetNames[0]}]`,
           `- Never invent asset names not in the list.`,
-          `- Only display ${npcName}'s image when ${npcName} is actively present in the scene.`,
-        ];
+          `- Only display ${npcName}'s image when ${npcName} is actively present in the scene.`
+        );
+
+        if (options.strictSceneMatch !== false) {
+          guideLines.push('', buildStrictSceneMatchRule(npcName));
+        }
 
         const extraKeys = String(options.extraKeywords || '')
           .split(',')
@@ -925,6 +1012,8 @@
       countUserPlaceholders,
       stripUserAssetBlockers,
       scanAssetModuleUserBlockers,
+      classifyAssetNames,
+      applyStrictSceneRuleToLore,
       buildAssetWhitelistGroup,
       hardenPreserveAssetRegex,
       findBestAssetModule,
@@ -966,6 +1055,7 @@
     replaceUser: true,
     stripUserBlockers: true,
     hideInvalidAssets: true,
+    strictSceneMatch: true,
     disableSourceModuleInChats: true,
     replaceUserInRegex: false,
     addNpcGuard: true,
@@ -1129,6 +1219,7 @@
       state.replaceUser = savedMeta.options.replaceUser !== false;
       state.stripUserBlockers = savedMeta.options.stripUserBlockers !== false;
       state.hideInvalidAssets = savedMeta.options.hideInvalidAssets !== false;
+      state.strictSceneMatch = savedMeta.options.strictSceneMatch !== false;
       state.disableSourceModuleInChats = savedMeta.options.disableSourceModuleInChats !== false;
       state.replaceUserInRegex = Boolean(savedMeta.options.replaceUserInRegex);
       state.addNpcGuard = savedMeta.options.addNpcGuard !== false;
@@ -1143,6 +1234,7 @@
       state.replaceUser = true;
       state.stripUserBlockers = true;
       state.hideInvalidAssets = true;
+      state.strictSceneMatch = true;
       state.disableSourceModuleInChats = true;
       state.replaceUserInRegex = false;
       state.addNpcGuard = true;
@@ -1249,6 +1341,7 @@
         replaceUser: state.replaceUser,
         stripUserBlockers: state.stripUserBlockers,
         hideInvalidAssets: state.hideInvalidAssets,
+        strictSceneMatch: state.strictSceneMatch,
         disableSourceModuleInChats: state.disableSourceModuleInChats,
         replaceUserInRegex: state.replaceUserInRegex,
         addNpcGuard: state.addNpcGuard,
@@ -1998,6 +2091,10 @@
                 <span>없는 에셋 키워드 출력 시 빈 박스 자동 숨김 + 확장자 자동 보정 (권장)</span>
               </label>
               <label class="p2m-check">
+                <input type="checkbox" id="p2m-strict-scene-match" ${state.strictSceneMatch ? 'checked' : ''} />
+                <span>에셋 상황 일치 강화 (NSFW/일상 섞임 방지 + 억지 다양성 제거, 권장)</span>
+              </label>
+              <label class="p2m-check">
                 <input type="checkbox" id="p2m-disable-source-mod" ${state.disableSourceModuleInChats ? 'checked' : ''} />
                 <span>적용한 채팅방에서 원본 에셋 모듈 자동 끄기 (중복 충돌 방지)</span>
               </label>
@@ -2179,6 +2276,7 @@
       }
     };
     bindCheck('p2m-hide-invalid-assets', 'hideInvalidAssets');
+    bindCheck('p2m-strict-scene-match', 'strictSceneMatch');
     bindCheck('p2m-disable-source-mod', 'disableSourceModuleInChats');
     bindCheck('p2m-replace-user', 'replaceUser');
     bindCheck('p2m-npc-guard', 'addNpcGuard');
